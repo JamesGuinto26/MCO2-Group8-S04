@@ -35,3 +35,8 @@ server/node_modules/
 # Large datasets
 database/*.csv
 database/*.csv.gz
+
+#impeccable design
+.impeccable/
+DESIGN.md
+PRODUCT.md
