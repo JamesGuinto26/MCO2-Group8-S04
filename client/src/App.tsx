@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { fetchHealth } from './api/railwayApi';
+import { ConcurrencyControlView } from './components/ConcurrencyControlView';
 import { ServiceTimetableView } from './components/ServiceTimetableView';
 import { SideRail } from './components/SideRail';
 import { TopBar } from './components/TopBar';
@@ -8,6 +9,7 @@ import type { HealthResponse, ShardName, WorkspaceTab } from './types/railway';
 
 export function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('timetable');
+  const [selectedStopId, setSelectedStopId] = useState<number | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthStatus, setHealthStatus] = useState<'checking' | 'online' | 'offline'>('checking');
   const [activeShards, setActiveShards] = useState<ShardName[]>(['Artemis']);
@@ -51,7 +53,18 @@ export function App() {
         <SideRail activeTab={activeTab} onSelectTab={setActiveTab} />
         <main className="main-content">
           {activeTab === 'timetable' ? (
-            <ServiceTimetableView onShardsActive={setActiveShards} />
+            <ServiceTimetableView
+              onShardsActive={setActiveShards}
+              onInspectStop={(stopId) => {
+                setSelectedStopId(stopId);
+                setActiveTab('concurrency');
+              }}
+            />
+          ) : activeTab === 'concurrency' ? (
+            <ConcurrencyControlView
+              initialStopId={selectedStopId}
+              onShardsActive={setActiveShards}
+            />
           ) : (
             <UpcomingModuleView
               mode={activeTab}

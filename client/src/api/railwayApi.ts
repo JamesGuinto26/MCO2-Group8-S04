@@ -1,4 +1,16 @@
-import type { HealthResponse, ServicesResponse, ShardName } from '../types/railway';
+import type {
+  CrudTransactionResponse,
+  HealthResponse,
+  IsolationLevel,
+  RailwayService,
+  ReplicaVerification,
+  SamplesResponse,
+  ServicesResponse,
+  ShardName,
+  SimulationCaseId,
+  SimulationResponse,
+  SimulationTxConfig,
+} from '../types/railway';
 
 export function predictShards(startDate: string, endDate: string): ShardName[] {
   if (!startDate || !endDate || startDate > endDate) return [];
@@ -64,5 +76,136 @@ export async function fetchServices({
     );
   }
 
+  return body;
+}
+
+export async function fetchSampleRecords(signal?: AbortSignal): Promise<SamplesResponse> {
+  const res = await fetch(`${API_BASE}/api/concurrency/samples`, { signal });
+  const body = (await res.json().catch(() => null)) as SamplesResponse | null;
+  if (!res.ok || !body?.success) {
+    throw new ApiError('Failed to load sample records', res.status);
+  }
+  return body;
+}
+
+export async function inspectStopRecord(
+  stopId: number,
+  signal?: AbortSignal
+): Promise<ReplicaVerification & { success: boolean }> {
+  const res = await fetch(`${API_BASE}/api/concurrency/inspect/${stopId}`, { signal });
+  const body = (await res.json().catch(() => null)) as
+    | (ReplicaVerification & { success: boolean; message?: string })
+    | null;
+  if (!res.ok || !body?.success) {
+    throw new ApiError(body?.message || `Failed to inspect stop_id=${stopId}`, res.status);
+  }
+  return body;
+}
+
+export async function runConcurrencySimulation(payload: {
+  caseType: SimulationCaseId;
+  stopId: number;
+  isolationLevel: IsolationLevel;
+  transactions: SimulationTxConfig[];
+}): Promise<SimulationResponse> {
+  const res = await fetch(`${API_BASE}/api/concurrency/simulate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const body = (await res.json().catch(() => null)) as SimulationResponse | null;
+  if (!res.ok || !body?.success) {
+    throw new ApiError(body?.message || `Simulation failed (${res.status})`, res.status);
+  }
+  return body;
+}
+
+export async function restoreStopRecord(payload: {
+  stopId: number;
+  snapshot: RailwayService | null;
+}): Promise<{ success: boolean; message: string; verification: ReplicaVerification }> {
+  const res = await fetch(`${API_BASE}/api/concurrency/restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !body?.success) {
+    throw new ApiError(body?.message || `Restore failed (${res.status})`, res.status);
+  }
+  return body;
+}
+
+export async function readServiceRecord(
+  stopId: number,
+  originNode: ShardName,
+  isolationLevel: IsolationLevel
+): Promise<CrudTransactionResponse> {
+  const params = new URLSearchParams({ originNode, isolationLevel });
+  const res = await fetch(`${API_BASE}/api/services/${stopId}?${params.toString()}`);
+  const body = (await res.json().catch(() => null)) as CrudTransactionResponse | null;
+  if (!res.ok || !body) {
+    throw new ApiError(body?.message || `Read failed (${res.status})`, res.status);
+  }
+  return body;
+}
+
+export async function createServiceRecord(payload: {
+  stop_id: number;
+  service_id: number;
+  service_date: string;
+  service_type: string;
+  station_code: string;
+  originNode: ShardName;
+  isolationLevel: IsolationLevel;
+  holdMs?: number;
+}): Promise<CrudTransactionResponse> {
+  const res = await fetch(`${API_BASE}/api/services`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const body = (await res.json().catch(() => null)) as CrudTransactionResponse | null;
+  if (!body) throw new ApiError(`Insert failed (${res.status})`, res.status);
+  return body;
+}
+
+export async function updateServiceRecord(
+  stopId: number,
+  payload: {
+    service_id?: number;
+    service_date?: string;
+    service_type?: string;
+    station_code?: string;
+    originNode: ShardName;
+    isolationLevel: IsolationLevel;
+    holdMs?: number;
+  }
+): Promise<CrudTransactionResponse> {
+  const res = await fetch(`${API_BASE}/api/services/${stopId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const body = (await res.json().catch(() => null)) as CrudTransactionResponse | null;
+  if (!body) throw new ApiError(`Update failed (${res.status})`, res.status);
+  return body;
+}
+
+export async function deleteServiceRecord(
+  stopId: number,
+  payload: {
+    originNode: ShardName;
+    isolationLevel: IsolationLevel;
+    holdMs?: number;
+  }
+): Promise<CrudTransactionResponse> {
+  const res = await fetch(`${API_BASE}/api/services/${stopId}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const body = (await res.json().catch(() => null)) as CrudTransactionResponse | null;
+  if (!body) throw new ApiError(`Delete failed (${res.status})`, res.status);
   return body;
 }

@@ -5,6 +5,7 @@ import { ShardRoutingBar } from './ShardRoutingBar';
 
 interface ServiceTimetableViewProps {
   onShardsActive: (shards: ShardName[]) => void;
+  onInspectStop?: (stopId: number) => void;
 }
 
 interface Preset {
@@ -30,7 +31,7 @@ function validateDateRange(start: string, end: string): string | null {
   return null;
 }
 
-export function ServiceTimetableView({ onShardsActive }: ServiceTimetableViewProps) {
+export function ServiceTimetableView({ onShardsActive, onInspectStop }: ServiceTimetableViewProps) {
   const [startDate, setStartDate] = useState('2023-01-01');
   const [endDate, setEndDate] = useState('2023-06-30');
   const [limit, setLimit] = useState(50);
@@ -253,6 +254,7 @@ export function ServiceTimetableView({ onShardsActive }: ServiceTimetableViewPro
                   <th>service_date</th>
                   <th>service_type</th>
                   <th>station_code</th>
+                  {onInspectStop && <th>Actions</th>}
                 </tr>
               </thead>
               <tbody>
@@ -264,6 +266,7 @@ export function ServiceTimetableView({ onShardsActive }: ServiceTimetableViewPro
                         <td><div className="skeleton-bar" style={{ width: '96px' }} /></td>
                         <td><div className="skeleton-bar" style={{ width: '90px' }} /></td>
                         <td><div className="skeleton-bar" style={{ width: '52px' }} /></td>
+                        {onInspectStop && <td><div className="skeleton-bar" style={{ width: '64px' }} /></td>}
                       </tr>
                     ))
                   : rows.map((row) => (
@@ -277,6 +280,18 @@ export function ServiceTimetableView({ onShardsActive }: ServiceTimetableViewPro
                         <td>
                           <span className="station-code">{row.station_code || '—'}</span>
                         </td>
+                        {onInspectStop && (
+                          <td>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              style={{ height: '26px', padding: '0 8px', fontSize: '11px' }}
+                              onClick={() => onInspectStop(row.stop_id)}
+                            >
+                              Simulate
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     ))}
               </tbody>

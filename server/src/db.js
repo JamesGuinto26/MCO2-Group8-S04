@@ -1,7 +1,10 @@
 import mysql from "mysql2/promise";
 import dotenv from "dotenv";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-dotenv.config();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
 const createDBPool = (prefix) => {
   return mysql.createPool({
@@ -12,11 +15,68 @@ const createDBPool = (prefix) => {
     database: "railway_db",
     dateStrings: true,
     waitForConnections: true,
-    connectionLimit: 10,
+    connectionLimit: 25,
     queueLimit: 0,
+    connectTimeout: 5000,
   });
 };
 
 export const heraDB = createDBPool("HERA");
 export const artemisDB = createDBPool("ARTEMIS");
 export const athenaDB = createDBPool("ATHENA");
+
+export const NODE_NAMES = ["Hera", "Artemis", "Athena"];
+
+export const nodePools = {
+  Hera: heraDB,
+  Artemis: artemisDB,
+  Athena: athenaDB,
+};
+
+export const CURRENT_NODE = process.env.NODE_NAME || "Hera";
+
+export async function checkAllNodesHealth() {
+  const entries = await Promise.all(
+    NODE_NAMES.map(async (name) => {
+      const pool = nodePools[name];
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const started = performance.now();
+        try {
+          const [rows] = await pool.query(
+            "SELECT @@transaction_isolation AS isolation"
+          );
+          const latencyMs = Math.round(performance.now() - started);
+          return [
+            name,
+            {
+              online: true,
+              latencyMs,
+              isolationLevel: rows?.[0]?.isolation || "UNKNOWN",
+              error: null,
+            },
+          ];
+        } catch (err) {
+          const isTransient =
+            err?.code === "ECONNRESET" ||
+            err?.code === "PROTOCOL_CONNECTION_LOST" ||
+            String(err?.message).includes("ECONNRESET");
+          if (attempt === 0 && isTransient) {
+            continue;
+          }
+          const latencyMs = Math.round(performance.now() - started);
+          return [
+            name,
+            {
+              online: false,
+              latencyMs,
+              isolationLevel: null,
+              error: err.message,
+            },
+          ];
+        }
+      }
+    })
+  );
+
+  return Object.fromEntries(entries);
+}

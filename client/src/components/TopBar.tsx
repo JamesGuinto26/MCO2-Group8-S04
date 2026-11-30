@@ -41,13 +41,23 @@ export function TopBar({ health, healthStatus, activeShards, onRefreshHealth }: 
       <div className="cluster-pills" role="status" aria-label="Distributed database node status">
         {CLUSTER_NODES.map((node) => {
           const isActive = activeShards.includes(node.name);
+          const nodeInfo = health?.nodes?.[node.name];
+          const nodeStatus =
+            healthStatus === 'checking'
+              ? 'checking'
+              : nodeInfo
+                ? nodeInfo.online
+                  ? 'online'
+                  : 'offline'
+                : healthStatus;
+          const latencySuffix = nodeInfo?.online ? ` · ${nodeInfo.latencyMs}ms` : '';
           return (
             <div
               key={node.name}
               className={`node-pill${isActive ? ' is-active' : ''}`}
-              title={`${node.name} (${node.role}) — ${healthStatus}`}
+              title={`${node.name} (${node.role}) — ${nodeStatus}${latencySuffix}`}
             >
-              <span className={`node-pill-dot ${healthStatus}`} aria-hidden="true" />
+              <span className={`node-pill-dot ${nodeStatus}`} aria-hidden="true" />
               <strong>{node.name}</strong>
               <span className="node-pill-role">{node.role}</span>
             </div>
