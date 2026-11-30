@@ -15,3 +15,26 @@ node server/test/recoveryScenarios.js --base-url 'https://your-demo-host' --arte
 ```
 
 The runner emits JSON lines and restores its fixture values after successful replay. If a run stops early, open the Recovery tab to inspect the current state and finish any replay before rerunning.
+
+## Database connection behavior
+
+Pools retire free connections after 60 seconds of idle time and limit both connections and queued requests. A normal checkout has a four-second deadline. Most SQL commands have a 15-second deadline, and recovery status and health probes use three-second deadlines. A timed-out connection is removed from the pool. The backend retries selected read-only probes and recovery-state setup once after a transient connection failure. A write or commit is attempted once and its outcome is resolved through the existing journal when possible.
+
+## CCS Cloud deployment checklist
+
+- Run `npm ci` and `npm test` from the server directory. Run `npm ci`, `npm run build`, and `npm run lint` from the client directory. Serve the built client through the configured API origin or reverse proxy.
+- Verify that Hera, Artemis, and Athena are distinct MySQL instances, the recovery migration is present, and the application account can read and write the required tables. Use the same release and recovery token on every demo backend. Set `NODE_NAME` for each site's backend and store connection settings in its environment.
+- Start one managed Express process per API port. Verify that `/api/health` reports all three database nodes online at `REPEATABLE READ` and `/api/recovery/status` reports `HEALTHY`, recovery enabled, and an empty pending queue.
+- From this repository's root on Windows, run the read-only stability suite against a local API that uses CCS Cloud. It covers sequential reads, concurrent bursts, and two 235-second idle intervals.
+
+  ```powershell
+  node server/test/backendStability.cjs test-results/ccs-stability 5000
+  ```
+
+- Run the integration suite in an approved test window with distinct, unused stop IDs. It creates and removes only those two disposable records. The suite checks both replica directions, replay retries, all three concurrency cases, additional isolation levels, and rejected inputs.
+
+  ```powershell
+  node server/test/cloudIntegration.cjs --port 5000 --artemis-stop-id 92026120101 --athena-stop-id 92026120102 --confirm-fixtures
+  ```
+
+- Retain the test artifacts locally and verify all nodes are healthy with zero pending operations when the run ends. The approved demo simulates data-plane failures. It still needs Hera's control connection for coordination during a simulated Hera outage.
