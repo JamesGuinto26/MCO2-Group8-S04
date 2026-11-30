@@ -2,12 +2,13 @@ import mysql from "mysql2/promise";
 import dotenv from "dotenv";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DB_PROBE_TIMEOUT_MS, manageDatabasePool, retryTransientRead } from "./lib/databasePool.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
 const createDBPool = (prefix, connectionLimit = 25) => {
-  return mysql.createPool({
+  return manageDatabasePool(mysql.createPool({
     host: process.env[`${prefix}_DB_HOST`],
     port: Number(process.env[`${prefix}_DB_PORT`]),
     user: process.env[`${prefix}_DB_USER`],
@@ -16,9 +17,12 @@ const createDBPool = (prefix, connectionLimit = 25) => {
     dateStrings: true,
     waitForConnections: true,
     connectionLimit,
-    queueLimit: 0,
+    // mysql2 only sweeps idle sockets when maxIdle is below connectionLimit.
+    maxIdle: Math.floor(connectionLimit / 2),
+    idleTimeout: 60000,
+    queueLimit: connectionLimit,
     connectTimeout: 5000,
-  });
+  }));
 };
 
 export const heraDB = createDBPool("HERA");
@@ -43,41 +47,24 @@ export async function checkAllNodesHealth(offlineNode) {
         return [name, { online: false, latencyMs: null, isolationLevel: null, error: "Simulated outage or catch-up in progress." }];
       }
       const pool = nodePools[name];
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const started = performance.now();
-        try {
-          const [rows] = await pool.query(
-            "SELECT @@transaction_isolation AS isolation"
-          );
-          const latencyMs = Math.round(performance.now() - started);
-          return [
-            name,
-            {
-              online: true,
-              latencyMs,
-              isolationLevel: rows?.[0]?.isolation || "UNKNOWN",
-              error: null,
-            },
-          ];
-        } catch (err) {
-          const isTransient =
-            err?.code === "ECONNRESET" ||
-            err?.code === "PROTOCOL_CONNECTION_LOST" ||
-            String(err?.message).includes("ECONNRESET");
-          if (attempt === 0 && isTransient) {
-            continue;
-          }
-          const latencyMs = Math.round(performance.now() - started);
-          return [
-            name,
-            {
-              online: false,
-              latencyMs,
-              isolationLevel: null,
-              error: err.message,
-            },
-          ];
-        }
+      const started = performance.now();
+      try {
+        const [rows] = await retryTransientRead(() => pool.query(
+          "SELECT @@transaction_isolation AS isolation", [], DB_PROBE_TIMEOUT_MS
+        ));
+        return [name, {
+          online: true,
+          latencyMs: Math.round(performance.now() - started),
+          isolationLevel: rows[0]?.isolation || "UNKNOWN",
+          error: null,
+        }];
+      } catch (error) {
+        return [name, {
+          online: false,
+          latencyMs: Math.round(performance.now() - started),
+          isolationLevel: null,
+          error: error.message,
+        }];
       }
     })
   );

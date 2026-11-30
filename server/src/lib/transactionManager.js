@@ -40,15 +40,15 @@ async function openTxConnection(nodeName, isolationLevel) {
   const conn = await pool.getConnection();
   try {
     await conn.query(
-      `SET SESSION TRANSACTION ISOLATION LEVEL ${isolationLevel}`
+      `SET SESSION innodb_lock_wait_timeout = ${LOCK_TIMEOUT_SECONDS}`
     );
     await conn.query(
-      `SET SESSION innodb_lock_wait_timeout = ${LOCK_TIMEOUT_SECONDS}`
+      `SET TRANSACTION ISOLATION LEVEL ${isolationLevel}`
     );
     await conn.query("START TRANSACTION");
     return conn;
   } catch (err) {
-    conn.release();
+    conn.destroy();
     throw err;
   }
 }
@@ -369,17 +369,19 @@ async function readTransaction({
 
 function nextServiceRow(operation, stopId, existing, payload) {
   if (operation === "DELETE") return null;
+  const serviceId = Number(payload.service_id ?? existing?.service_id);
+  if ((operation === "INSERT" || payload.service_id !== undefined) &&
+      (!Number.isSafeInteger(serviceId) || serviceId <= 0 || payload.service_id === null)) {
+    throw new Error("service_id must be a positive safe integer.");
+  }
   if (operation === "INSERT") {
     if (existing) throw new Error(`Record stop_id=${stopId} already exists.`);
-    if (!Number.isInteger(Number(payload.service_id)) || Number(payload.service_id) <= 0) {
-      throw new Error("service_id must be a positive integer.");
-    }
     if (!validateServiceDate(payload.service_date)) {
       throw new Error("service_date must be a valid date in 2023 (YYYY-MM-DD).");
     }
     return {
       stop_id: stopId,
-      service_id: Number(payload.service_id),
+      service_id: serviceId,
       service_date: payload.service_date,
       service_type: payload.service_type ?? "Express",
       station_code: payload.station_code ?? "CEN",
@@ -393,7 +395,7 @@ function nextServiceRow(operation, stopId, existing, payload) {
   }
   return {
     stop_id: stopId,
-    service_id: payload.service_id === undefined ? existing.service_id : Number(payload.service_id),
+    service_id: serviceId,
     service_date: serviceDate,
     service_type: payload.service_type === undefined ? existing.service_type : payload.service_type,
     station_code: payload.station_code === undefined ? existing.station_code : payload.station_code,
@@ -555,7 +557,7 @@ async function writeReplicas({
   if (!["INSERT", "UPDATE", "DELETE"].includes(op)) {
     throw new Error(`Unsupported write operation: ${operation}`);
   }
-  if (!Number.isInteger(numericStopId) || numericStopId <= 0) {
+  if (!Number.isSafeInteger(numericStopId) || numericStopId <= 0) {
     throw new Error(`Invalid stop_id: ${stopId}`);
   }
 
@@ -856,8 +858,14 @@ export async function restoreStopSnapshot(stopId, snapshotRow) {
 
 async function restoreReplicas(stopId, snapshotRow, journaled) {
   const numericStopId = Number(stopId);
+  if (!Number.isSafeInteger(numericStopId) || numericStopId <= 0) {
+    throw new RecoveryError(400, "A valid positive safe integer stop ID is required.");
+  }
   if (snapshotRow && Number(snapshotRow.stop_id) !== numericStopId) {
     throw new RecoveryError(400, "The snapshot must belong to the selected stop ID.");
+  }
+  if (snapshotRow && (!Number.isSafeInteger(Number(snapshotRow.service_id)) || Number(snapshotRow.service_id) <= 0)) {
+    throw new RecoveryError(400, "The snapshot must have a positive safe integer service ID.");
   }
   let heraConn = null;
   let artConn = null;

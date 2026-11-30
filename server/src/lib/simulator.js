@@ -18,7 +18,7 @@ export async function runConcurrencySimulation({
   transactions = [],
 }) {
   const numericStopId = Number(stopId);
-  if (!Number.isInteger(numericStopId) || numericStopId <= 0) {
+  if (!Number.isSafeInteger(numericStopId) || numericStopId <= 0) {
     throw new Error("A valid positive integer stopId is required.");
   }
   const level = normalizeIsolationLevel(isolationLevel);

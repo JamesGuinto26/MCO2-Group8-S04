@@ -37,7 +37,7 @@ app.get("/api/health", async (req, res) => {
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: "Health check failed.",
       server: `${CURRENT_NODE} Backend`,

@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { nodePools, NODE_NAMES, recoveryControlDB } from "../db.js";
+import { DB_PROBE_TIMEOUT_MS, retryTransientRead } from "./databasePool.js";
 import { cleanServiceRow, rowsEqual } from "./routing.js";
 
 const demoToken = process.env.RECOVERY_DEMO_TOKEN;
@@ -20,22 +21,35 @@ export function canOperateRecovery(token) {
   return timingSafeEqual(digest(token), digest(demoToken));
 }
 
-export async function withRecoveryState(run, exclusive = false) {
-  if (!RECOVERY_ENABLED) return run(HEALTHY);
-  const connection = await recoveryControlDB.getConnection();
+async function openRecoveryState(exclusive) {
+  const timeoutMs = exclusive ? undefined : DB_PROBE_TIMEOUT_MS;
+  const connection = await recoveryControlDB.getConnection(timeoutMs);
   try {
-    await connection.beginTransaction();
+    await connection.beginTransaction(timeoutMs);
     const lock = exclusive ? "FOR UPDATE" : "FOR SHARE";
     const [[state]] = await connection.query(
-      `SELECT phase, offline_node AS offlineNode FROM recovery_control WHERE id = 1 ${lock}`
+      `SELECT phase, offline_node AS offlineNode FROM recovery_control WHERE id = 1 ${lock}`,
+      [], timeoutMs
     );
     if (!state) throw new RecoveryError(503, "Initialize the recovery tables before enabling recovery.");
+    return { connection, state };
+  } catch (error) {
+    connection.destroy();
+    throw error;
+  }
+}
+
+export async function withRecoveryState(run, exclusive = false) {
+  if (!RECOVERY_ENABLED) return run(HEALTHY);
+  // Only retry obtaining the lock and reading state. The callback can commit writes.
+  const { connection, state } = await retryTransientRead(() => openRecoveryState(exclusive));
+  try {
     const result = await run(state, connection);
     if (exclusive) {
       await connection.commit();
     } else {
       try {
-        await connection.rollback();
+        await connection.rollback(DB_PROBE_TIMEOUT_MS);
       } catch {
         connection.destroy();
       }
@@ -43,7 +57,7 @@ export async function withRecoveryState(run, exclusive = false) {
     return result;
   } catch (error) {
     try {
-      await connection.rollback();
+      await connection.rollback(DB_PROBE_TIMEOUT_MS);
     } catch {
       connection.destroy();
     }
@@ -106,11 +120,11 @@ export async function checkJournalCommit(node, operationId) {
 async function pendingEntries(state, limit) {
   const forTarget = state.offlineNode ? "AND target_node = ?" : "";
   const groups = await Promise.all(journalSources(state).map(async (sourceNode) => {
-    const [entries] = await nodePools[sourceNode].execute(
+    const [entries] = await retryTransientRead(() => nodePools[sourceNode].execute(
       `SELECT operation_id AS operationId, stop_id AS stopId, target_node AS targetNode, row_data AS rowData
        FROM recovery_journal WHERE applied_at IS NULL ${forTarget} ORDER BY sequence_id LIMIT ?`,
-      state.offlineNode ? [state.offlineNode, limit] : [limit]
-    );
+      state.offlineNode ? [state.offlineNode, limit] : [limit], DB_PROBE_TIMEOUT_MS
+    ));
     return entries.map((entry) => ({ ...entry, sourceNode }));
   }));
   return groups.flat().slice(0, limit);
@@ -164,10 +178,10 @@ export async function getRecoveryStatus() {
     const sources = RECOVERY_ENABLED ? journalSources(state) : [];
     const [queuedCounts, pending] = await Promise.all([
       Promise.all(sources.map(async (source) => {
-        const [[row]] = await nodePools[source].execute(
+        const [[row]] = await retryTransientRead(() => nodePools[source].execute(
           `SELECT COUNT(*) AS count FROM recovery_journal WHERE applied_at IS NULL ${state.offlineNode ? "AND target_node = ?" : ""}`,
-          state.offlineNode ? [state.offlineNode] : []
-        );
+          state.offlineNode ? [state.offlineNode] : [], DB_PROBE_TIMEOUT_MS
+        ));
         return Number(row.count);
       })),
       RECOVERY_ENABLED ? pendingEntries(state, 50) : [],

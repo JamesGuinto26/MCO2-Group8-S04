@@ -145,7 +145,7 @@ router.get("/", async (req, res) => {
 router.get("/:stopId", async (req, res) => {
   try {
     const stopId = Number(req.params.stopId);
-    if (!Number.isInteger(stopId) || stopId <= 0) {
+    if (!Number.isSafeInteger(stopId) || stopId <= 0) {
       return res.status(400).json({ success: false, message: "Invalid stop_id." });
     }
 

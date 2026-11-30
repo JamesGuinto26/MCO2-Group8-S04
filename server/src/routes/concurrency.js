@@ -45,7 +45,7 @@ router.get("/samples", async (req, res) => {
 router.get("/inspect/:stopId", async (req, res) => {
   try {
     const stopId = Number(req.params.stopId);
-    if (!Number.isInteger(stopId) || stopId <= 0) {
+    if (!Number.isSafeInteger(stopId) || stopId <= 0) {
       return res.status(400).json({
         success: false,
         message: "A valid positive integer stopId is required.",
@@ -84,7 +84,7 @@ router.post("/restore", async (req, res) => {
   try {
     const { stopId, snapshot } = req.body;
     const numericStopId = Number(stopId);
-    if (!Number.isInteger(numericStopId) || numericStopId <= 0) {
+    if (!Number.isSafeInteger(numericStopId) || numericStopId <= 0) {
       return res.status(400).json({
         success: false,
         message: "A valid positive integer stopId is required.",
