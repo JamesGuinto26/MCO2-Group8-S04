@@ -4,8 +4,10 @@ import dotenv from "dotenv";
 
 import { checkAllNodesHealth, CURRENT_NODE } from "./db.js";
 import { DEFAULT_ISOLATION_LEVEL } from "./lib/routing.js";
+import { withRecoveryState } from "./lib/recovery.js";
 import servicesRouter from "./routes/services.js";
 import concurrencyRouter from "./routes/concurrency.js";
+import recoveryRouter from "./routes/recovery.js";
 
 dotenv.config();
 
@@ -17,7 +19,10 @@ app.use(express.json());
 
 app.get("/api/health", async (req, res) => {
   try {
-    const nodes = await checkAllNodesHealth();
+    const { nodes, phase } = await withRecoveryState(async (state) => ({
+      nodes: await checkAllNodesHealth(state.offlineNode),
+      phase: state.phase,
+    }));
     const allOnline = Object.values(nodes).every((n) => n.online);
     res.json({
       success: allOnline,
@@ -28,6 +33,7 @@ app.get("/api/health", async (req, res) => {
       currentNode: CURRENT_NODE,
       defaultIsolationLevel: DEFAULT_ISOLATION_LEVEL,
       nodes,
+      ...(phase !== "HEALTHY" && { recoveryPhase: phase }),
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
@@ -43,6 +49,7 @@ app.get("/api/health", async (req, res) => {
 
 app.use("/api/services", servicesRouter);
 app.use("/api/concurrency", concurrencyRouter);
+app.use("/api/recovery", recoveryRouter);
 
 app.listen(PORT, () => {
   console.log(`Server (${CURRENT_NODE}) running on http://localhost:${PORT}`);

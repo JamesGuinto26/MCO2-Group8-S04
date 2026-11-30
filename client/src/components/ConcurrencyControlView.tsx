@@ -705,7 +705,7 @@ export function ConcurrencyControlView({
                         />
                       </div>
                       <div className="tl-meta mono-cell">
-                        {tx.status === 'COMMITTED' ? 'COMMIT' : 'ROLLBACK'} · {tx.durationMs}ms
+                        {tx.status.replaceAll('_', ' ')} · {tx.durationMs}ms
                         {tx.lockWaitMs > 0 ? ` (wait ${tx.lockWaitMs}ms)` : ''}
                       </div>
                     </div>

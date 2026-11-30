@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { fetchHealth } from './api/railwayApi';
 import { ConcurrencyControlView } from './components/ConcurrencyControlView';
+import { RecoveryView } from './components/RecoveryView';
 import { ServiceTimetableView } from './components/ServiceTimetableView';
 import { SideRail } from './components/SideRail';
 import { TopBar } from './components/TopBar';
-import { UpcomingModuleView } from './components/UpcomingModuleView';
 import type { HealthResponse, ShardName, WorkspaceTab } from './types/railway';
 
 export function App() {
@@ -66,9 +66,9 @@ export function App() {
               onShardsActive={setActiveShards}
             />
           ) : (
-            <UpcomingModuleView
-              mode={activeTab}
+            <RecoveryView
               onBackToTimetable={() => setActiveTab('timetable')}
+              onStateChange={() => void refreshHealth()}
             />
           )}
         </main>

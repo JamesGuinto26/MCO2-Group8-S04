@@ -1,4 +1,16 @@
+import { randomUUID } from "node:crypto";
 import { nodePools, NODE_NAMES } from "../db.js";
+import {
+  RECOVERY_ENABLED,
+  RecoveryError,
+  checkJournalCommit,
+  confirmReplicaCommit,
+  hasPendingWrites,
+  recordRecoveryWrite,
+  trackReplicaCommit,
+  withRecoveryReadState,
+  withRecoveryState,
+} from "./recovery.js";
 import {
   cleanServiceRow,
   getFragmentForDate,
@@ -41,12 +53,13 @@ async function openTxConnection(nodeName, isolationLevel) {
   }
 }
 
-async function safeRollbackAndRelease(conn) {
+async function safeRollbackAndRelease(conn, lockKey) {
   if (!conn) return;
   try {
     await conn.query("ROLLBACK");
+    await releaseHeraAdvisoryLock(conn, lockKey);
   } catch {
-    // Ignore rollback errors on closed connections
+    conn.destroy();
   } finally {
     conn.release();
   }
@@ -72,7 +85,7 @@ async function releaseHeraAdvisoryLock(conn, lockKey) {
   try {
     await conn.query("DO RELEASE_LOCK(?)", [lockKey]);
   } catch {
-    // Connection may already be closed
+    conn.destroy();
   }
 }
 
@@ -93,10 +106,15 @@ async function selectStopOnConn(conn, stopId, forUpdate = false) {
  * verifies distributed consistency invariants.
  */
 export async function inspectAndVerifyStop(stopId) {
+  return withRecoveryState((state) => inspectReplicas(stopId, state.offlineNode));
+}
+
+async function inspectReplicas(stopId, offlineNode) {
   const numericStopId = Number(stopId);
   const queries = await Promise.all(
     NODE_NAMES.map(async (node) => {
       try {
+        if (node === offlineNode) throw new Error("Simulated outage or catch-up in progress.");
         const [rows] = await nodePools[node].execute(
           `SELECT stop_id, service_id, service_date, service_type,
                   TRIM(TRAILING '\r' FROM station_code) AS station_code
@@ -192,24 +210,33 @@ export async function inspectAndVerifyStop(stopId) {
  * Optionally performs a second read inside the same transaction (for Case #2
  * isolation-level demonstration).
  */
-export async function runReadTransaction({
+export async function runReadTransaction(options) {
+  return withRecoveryReadState((state) => readTransaction(options, state));
+}
+
+async function readTransaction({
   txId = "Tx-Read",
   originNode = "Hera",
   stopId,
   isolationLevel = "REPEATABLE READ",
   secondReadDelayMs = 0,
   onEvent = () => {},
-}) {
+}, state) {
   const origin = normalizeNode(originNode);
   const level = normalizeIsolationLevel(isolationLevel);
   if (!origin) throw new Error(`Invalid originNode: ${originNode}`);
   if (!level) throw new Error(`Invalid isolationLevel: ${isolationLevel}`);
 
-  const location = await locateStopAcrossNodes(stopId);
+  const location = await locateStopAcrossNodes(stopId, state);
   let targetNode = origin;
   let routedVia = null;
 
-  if (origin !== "Hera") {
+  if (state.offlineNode === "Hera") {
+    targetNode = location.fragment || (origin === "Hera" ? "Artemis" : origin);
+  } else if (state.preferHera || origin === state.offlineNode ||
+      (state.offlineNode && location.fragment === state.offlineNode)) {
+    targetNode = "Hera";
+  } else if (origin !== "Hera") {
     if (location.exists && location.fragment && location.fragment !== origin) {
       // Location transparency: origin fragment does not store this date range
       targetNode = location.fragment;
@@ -218,6 +245,9 @@ export async function runReadTransaction({
       targetNode = "Hera";
       routedVia = `${origin} → Hera (Central Lookup)`;
     }
+  }
+  if (targetNode !== origin && !routedVia) {
+    routedVia = `${origin} → ${targetNode} (Recovery Routing)`;
   }
 
   let conn = null;
@@ -337,11 +367,175 @@ export async function runReadTransaction({
   }
 }
 
-/**
- * Executes a transactional WRITE (INSERT, UPDATE, or DELETE) using
- * Eager Update-Anywhere + Hera-First Canonical Strict 2PL and bidirectional replication.
- */
-export async function runWriteTransaction({
+function nextServiceRow(operation, stopId, existing, payload) {
+  if (operation === "DELETE") return null;
+  if (operation === "INSERT") {
+    if (existing) throw new Error(`Record stop_id=${stopId} already exists.`);
+    if (!Number.isInteger(Number(payload.service_id)) || Number(payload.service_id) <= 0) {
+      throw new Error("service_id must be a positive integer.");
+    }
+    if (!validateServiceDate(payload.service_date)) {
+      throw new Error("service_date must be a valid date in 2023 (YYYY-MM-DD).");
+    }
+    return {
+      stop_id: stopId,
+      service_id: Number(payload.service_id),
+      service_date: payload.service_date,
+      service_type: payload.service_type ?? "Express",
+      station_code: payload.station_code ?? "CEN",
+    };
+  }
+
+  if (!existing) throw new Error(`Record stop_id=${stopId} not found.`);
+  const serviceDate = payload.service_date || existing.service_date;
+  if (!validateServiceDate(serviceDate)) {
+    throw new Error("service_date must be a valid date in 2023 (YYYY-MM-DD).");
+  }
+  return {
+    stop_id: stopId,
+    service_id: payload.service_id === undefined ? existing.service_id : Number(payload.service_id),
+    service_date: serviceDate,
+    service_type: payload.service_type === undefined ? existing.service_type : payload.service_type,
+    station_code: payload.station_code === undefined ? existing.station_code : payload.station_code,
+  };
+}
+
+async function commitReplicatedWrite(source, stopId, changes, commit) {
+  if (commit) {
+    await recordRecoveryWrite(source, commit.operationId, stopId, changes);
+    for (const { connection } of changes) await trackReplicaCommit(connection, commit.operationId);
+    commit.attempted = true;
+    await source.query("COMMIT");
+    commit.confirmed = true;
+  }
+
+  for (const { connection, target } of changes) {
+    await connection.query("COMMIT");
+    if (commit) await confirmReplicaCommit(source, commit.operationId, target);
+  }
+  if (!commit) await source.query("COMMIT");
+}
+
+async function outcomeAfterCommitError(commit, sourceNode) {
+  if (!commit?.attempted) return "ROLLED_BACK";
+  if (commit.confirmed) return "REPLICATION_PENDING";
+  try {
+    if (await checkJournalCommit(sourceNode, commit.operationId)) return "REPLICATION_PENDING";
+  } catch {
+    // The commit acknowledgment may have been lost. Leave the result uncertain.
+  }
+  return "COMMIT_UNKNOWN";
+}
+
+async function writeDuringOutage(options, { node, target, existing, finalRow, startedAt, lockWaitMs }) {
+  const { txId, operation, originNode, isolationLevel, stopId, holdMs, onEvent } = options;
+  const commit = { operationId: randomUUID() };
+  let connection;
+  let status;
+  let error = null;
+  try {
+    onEvent({ txId, originNode, targetNode: node, phase: "START", detail: `Started ${operation} on surviving writer ${node}.` });
+    connection = await openTxConnection(node, isolationLevel);
+    await selectStopOnConn(connection, stopId, true);
+    if (operation === "INSERT") {
+      await connection.execute(
+        `INSERT INTO railway_services (stop_id, service_id, service_date, service_type, station_code)
+         VALUES (?, ?, ?, ?, ?)`,
+        [stopId, finalRow.service_id, finalRow.service_date, finalRow.service_type, finalRow.station_code]
+      );
+    } else if (operation === "UPDATE") {
+      await connection.execute(
+        `UPDATE railway_services SET service_id = ?, service_date = ?, service_type = ?, station_code = ?
+         WHERE stop_id = ?`,
+        [finalRow.service_id, finalRow.service_date, finalRow.service_type, finalRow.station_code, stopId]
+      );
+    } else if (existing) {
+      await connection.execute("DELETE FROM railway_services WHERE stop_id = ?", [stopId]);
+    }
+    const changed = operation !== "DELETE" || Boolean(existing);
+    if (changed) await recordRecoveryWrite(connection, commit.operationId, stopId, [{ target, row: finalRow }]);
+    const pause = clampHoldMs(holdMs);
+    if (pause) await delay(pause);
+    commit.attempted = changed;
+    await connection.commit();
+    status = changed ? "REPLICATION_PENDING" : "COMMITTED";
+  } catch (err) {
+    error = err.message;
+    await safeRollbackAndRelease(connection);
+    connection = null;
+    status = await outcomeAfterCommitError(commit, node);
+  } finally {
+    if (connection) connection.release();
+  }
+
+  const detail = status === "REPLICATION_PENDING"
+    ? `Committed on ${node}. Replication to ${target} is pending.`
+    : error ?? `No record to delete on ${node}.`;
+  onEvent({ txId, originNode, targetNode: node, phase: status, detail, rowSnapshot: finalRow });
+  return {
+    txId, operation, originNode, targetNode: node, isolationLevel, status, lockWaitMs,
+    routedVia: originNode === node ? null : `${originNode} → ${node} (Recovery Routing)`,
+    durationMs: Math.round(performance.now() - startedAt),
+    finalRow: status === "REPLICATION_PENDING" ? finalRow : null,
+    replicatedTo: [], error,
+    ...(commit.attempted && { operationId: commit.operationId }),
+  };
+}
+
+export async function runWriteTransaction(options) {
+  if (!RECOVERY_ENABLED) return writeReplicas(options);
+
+  const originNode = normalizeNode(options.originNode ?? "Hera");
+  const isolationLevel = normalizeIsolationLevel(options.isolationLevel);
+  const operation = String(options.operation ?? "UPDATE").toUpperCase();
+  const stopId = Number(options.stopId);
+  if (!originNode || !isolationLevel) throw new RecoveryError(400, "Invalid origin node or isolation level.");
+  if (!["INSERT", "UPDATE", "DELETE"].includes(operation) || !Number.isSafeInteger(stopId) || stopId <= 0) {
+    throw new RecoveryError(400, "A valid write operation and stop ID are required.");
+  }
+  const normalized = { txId: "Tx-Write", payload: {}, onEvent: () => {}, ...options, originNode, isolationLevel, operation, stopId };
+
+  return withRecoveryState(async (state, coordinator) => {
+    const startedAt = performance.now();
+    const lockKey = await acquireHeraAdvisoryLock(coordinator, stopId);
+    const lockWaitMs = Math.round(performance.now() - startedAt);
+    try {
+      const { phase, offlineNode } = state;
+      if (!offlineNode) {
+        if (phase === "REPLAYING" || await hasPendingWrites(nodePools.Hera, stopId)) {
+          throw new RecoveryError(503, "This record is awaiting replica catch-up. Retry after replay.");
+        }
+        return await writeReplicas(normalized, { lockWaitMs, startedAt });
+      }
+
+      const { row: existing } = await locateStopAcrossNodes(stopId, { offlineNode, preferHera: offlineNode !== "Hera" });
+      const finalRow = nextServiceRow(operation, stopId, existing, normalized.payload);
+      const previousFragment = existing ? getFragmentForDate(existing.service_date) : null;
+      const nextFragment = finalRow ? getFragmentForDate(finalRow.service_date) : null;
+      const affected = offlineNode === "Hera" || [previousFragment, nextFragment].includes(offlineNode);
+      if (!affected) {
+        if (await hasPendingWrites(nodePools.Hera, stopId)) {
+          throw new RecoveryError(503, "This record is awaiting replica catch-up. Retry after replay.");
+        }
+        return await writeReplicas(normalized, { lockWaitMs, startedAt });
+      }
+      if (phase === "REPLAYING") throw new RecoveryError(503, "The replica is catching up. Retry the write after replay.");
+      if (previousFragment && nextFragment && previousFragment !== nextFragment) {
+        throw new RecoveryError(503, "Changes that move records between fragments require all nodes to be available.");
+      }
+
+      const fragment = previousFragment || nextFragment || "Artemis";
+      const node = offlineNode === "Hera" ? fragment : "Hera";
+      return await writeDuringOutage(normalized, {
+        node, target: offlineNode, existing, finalRow, startedAt, lockWaitMs,
+      });
+    } finally {
+      await releaseHeraAdvisoryLock(coordinator, lockKey);
+    }
+  });
+}
+
+async function writeReplicas({
   txId = "Tx-Write",
   originNode = "Hera",
   operation = "UPDATE",
@@ -350,7 +544,7 @@ export async function runWriteTransaction({
   isolationLevel = "REPEATABLE READ",
   holdMs = 0,
   onEvent = () => {},
-}) {
+}, coordinator) {
   const origin = normalizeNode(originNode);
   const level = normalizeIsolationLevel(isolationLevel);
   const op = String(operation).toUpperCase();
@@ -369,11 +563,12 @@ export async function runWriteTransaction({
   let fragConn = null;
   let newFragConn = null;
   let lockKey = null;
-  const startedAt = performance.now();
+  const startedAt = coordinator?.startedAt ?? performance.now();
   let lockWaitMs = 0;
   let replicatedTo = [];
   let targetFragment = null;
   let finalRow = null;
+  const commit = coordinator ? { operationId: randomUUID() } : null;
 
   try {
     onEvent({
@@ -387,9 +582,9 @@ export async function runWriteTransaction({
     // Step 1: Canonical Lock Acquisition on Hera FIRST (prevents distributed deadlocks)
     const lockStart = performance.now();
     heraConn = await openTxConnection("Hera", level);
-    lockKey = await acquireHeraAdvisoryLock(heraConn, numericStopId);
+    if (!coordinator) lockKey = await acquireHeraAdvisoryLock(heraConn, numericStopId);
     const existingOnHera = await selectStopOnConn(heraConn, numericStopId, true);
-    lockWaitMs = Math.round(performance.now() - lockStart);
+    lockWaitMs = (coordinator?.lockWaitMs ?? 0) + Math.round(performance.now() - lockStart);
 
     onEvent({
       txId,
@@ -400,27 +595,9 @@ export async function runWriteTransaction({
     });
 
     if (op === "INSERT") {
-      if (existingOnHera) {
-        throw new Error(`Record stop_id=${numericStopId} already exists.`);
-      }
-      const { service_id, service_date, service_type, station_code } = payload;
-      if (!Number.isInteger(Number(service_id)) || Number(service_id) <= 0) {
-        throw new Error("service_id must be a positive integer.");
-      }
-      if (!validateServiceDate(service_date)) {
-        throw new Error("service_date must be a valid date in 2023 (YYYY-MM-DD).");
-      }
-
-      targetFragment = getFragmentForDate(service_date);
+      const newRow = nextServiceRow(op, numericStopId, existingOnHera, payload);
+      targetFragment = getFragmentForDate(newRow.service_date);
       fragConn = await openTxConnection(targetFragment, level);
-
-      const newRow = {
-        stop_id: numericStopId,
-        service_id: Number(service_id),
-        service_date,
-        service_type: service_type ?? "Express",
-        station_code: station_code ?? "CEN",
-      };
 
       const writeNodes =
         origin === targetFragment
@@ -453,26 +630,8 @@ export async function runWriteTransaction({
         rowSnapshot: finalRow,
       });
     } else if (op === "UPDATE") {
-      if (!existingOnHera) {
-        throw new Error(`Record stop_id=${numericStopId} not found.`);
-      }
-
-      const nextServiceId =
-        payload.service_id !== undefined
-          ? Number(payload.service_id)
-          : existingOnHera.service_id;
-      const nextDate = payload.service_date || existingOnHera.service_date;
-      if (!validateServiceDate(nextDate)) {
-        throw new Error("service_date must be a valid date in 2023 (YYYY-MM-DD).");
-      }
-      const nextType =
-        payload.service_type !== undefined
-          ? payload.service_type
-          : existingOnHera.service_type;
-      const nextStation =
-        payload.station_code !== undefined
-          ? payload.station_code
-          : existingOnHera.station_code;
+      finalRow = nextServiceRow(op, numericStopId, existingOnHera, payload);
+      const { service_id: nextServiceId, service_date: nextDate, service_type: nextType, station_code: nextStation } = finalRow;
 
       const oldFragment = getFragmentForDate(existingOnHera.service_date);
       const newFragment = getFragmentForDate(nextDate);
@@ -495,14 +654,6 @@ export async function runWriteTransaction({
             [nextServiceId, nextDate, nextType, nextStation, numericStopId]
           );
         }
-
-        finalRow = {
-          stop_id: numericStopId,
-          service_id: nextServiceId,
-          service_date: nextDate,
-          service_type: nextType,
-          station_code: nextStation,
-        };
 
         onEvent({
           txId,
@@ -532,14 +683,6 @@ export async function runWriteTransaction({
            VALUES (?, ?, ?, ?, ?)`,
           [numericStopId, nextServiceId, nextDate, nextType, nextStation]
         );
-
-        finalRow = {
-          stop_id: numericStopId,
-          service_id: nextServiceId,
-          service_date: nextDate,
-          service_type: nextType,
-          station_code: nextStation,
-        };
 
         onEvent({
           txId,
@@ -616,10 +759,12 @@ export async function runWriteTransaction({
       await delay(clampedHold);
     }
 
-    // Commit fragments first, then Hera (releasing Hera X-lock last)
-    if (newFragConn) await newFragConn.query("COMMIT");
-    if (fragConn) await fragConn.query("COMMIT");
-    await heraConn.query("COMMIT");
+    const changes = [{ target: targetFragment, connection: fragConn, row: finalRow }];
+    if (newFragConn) {
+      changes[0].connection = newFragConn;
+      changes.push({ target: getFragmentForDate(existingOnHera.service_date), connection: fragConn, row: null });
+    }
+    await commitReplicatedWrite(heraConn, numericStopId, changes, commit);
 
     const totalMs = Math.round(performance.now() - startedAt);
     onEvent({
@@ -627,7 +772,7 @@ export async function runWriteTransaction({
       originNode: origin,
       targetNode: targetFragment || "Hera",
       phase: "COMMIT",
-      detail: `Committed atomically across Hera and ${targetFragment || "fragment"} in ${totalMs}ms.`,
+      detail: `Committed on ${["Hera", ...changes.map(({ target }) => target)].join(", ")} in ${totalMs}ms.`,
       rowSnapshot: finalRow,
     });
 
@@ -653,15 +798,16 @@ export async function runWriteTransaction({
     newFragConn = null;
     await safeRollbackAndRelease(fragConn);
     fragConn = null;
-    await safeRollbackAndRelease(heraConn);
+    await safeRollbackAndRelease(heraConn, lockKey);
     heraConn = null;
+    const status = await outcomeAfterCommitError(commit, "Hera");
 
     onEvent({
       txId,
       originNode: origin,
       targetNode: "Hera",
-      phase: "ROLLBACK",
-      detail: `Rolled back ${op}: ${err.message}`,
+      phase: status === "ROLLED_BACK" ? "ROLLBACK" : status,
+      detail: status === "REPLICATION_PENDING" ? "Committed on Hera. Replica catch-up is pending." : err.message,
     });
 
     return {
@@ -671,12 +817,13 @@ export async function runWriteTransaction({
       targetNode: targetFragment || "Hera",
       routedVia: null,
       isolationLevel: level,
-      status: "ROLLED_BACK",
+      status,
       lockWaitMs,
       durationMs: Math.round(performance.now() - startedAt),
-      finalRow: null,
+      finalRow: status === "REPLICATION_PENDING" ? finalRow : null,
       replicatedTo: [],
       error: err.message,
+      ...(commit?.attempted && { operationId: commit.operationId }),
     };
   } finally {
     await releaseHeraAdvisoryLock(heraConn, lockKey);
@@ -690,7 +837,28 @@ export async function runWriteTransaction({
  * Restores a stop_id back to a captured snapshot across Hera and its fragment(s).
  */
 export async function restoreStopSnapshot(stopId, snapshotRow) {
+  await withRecoveryState(async (state, coordinator) => {
+    if (state.phase !== "HEALTHY") {
+      throw new RecoveryError(503, "Restore the test fixture after recovery is complete.");
+    }
+    const lockKey = coordinator ? await acquireHeraAdvisoryLock(coordinator, stopId) : null;
+    try {
+      if (coordinator && await hasPendingWrites(nodePools.Hera, stopId)) {
+        throw new RecoveryError(503, "Replay the pending writes before restoring this record.");
+      }
+      await restoreReplicas(stopId, snapshotRow, Boolean(coordinator));
+    } finally {
+      await releaseHeraAdvisoryLock(coordinator, lockKey);
+    }
+  });
+  return inspectAndVerifyStop(stopId);
+}
+
+async function restoreReplicas(stopId, snapshotRow, journaled) {
   const numericStopId = Number(stopId);
+  if (snapshotRow && Number(snapshotRow.stop_id) !== numericStopId) {
+    throw new RecoveryError(400, "The snapshot must belong to the selected stop ID.");
+  }
   let heraConn = null;
   let artConn = null;
   let athConn = null;
@@ -698,7 +866,7 @@ export async function restoreStopSnapshot(stopId, snapshotRow) {
 
   try {
     heraConn = await openTxConnection("Hera", "REPEATABLE READ");
-    lockKey = await acquireHeraAdvisoryLock(heraConn, numericStopId);
+    if (!journaled) lockKey = await acquireHeraAdvisoryLock(heraConn, numericStopId);
     artConn = await openTxConnection("Artemis", "REPEATABLE READ");
     athConn = await openTxConnection("Athena", "REPEATABLE READ");
 
@@ -708,10 +876,10 @@ export async function restoreStopSnapshot(stopId, snapshotRow) {
       ]);
     }
 
-    if (snapshotRow) {
-      const clean = cleanServiceRow(snapshotRow);
-      const frag = getFragmentForDate(clean.service_date);
-      const fragConn = frag === "Artemis" ? artConn : athConn;
+    const clean = cleanServiceRow(snapshotRow);
+    const fragment = clean ? getFragmentForDate(clean.service_date) : null;
+    if (clean) {
+      const fragConn = fragment === "Artemis" ? artConn : athConn;
 
       for (const c of [heraConn, fragConn]) {
         await c.execute(
@@ -728,17 +896,17 @@ export async function restoreStopSnapshot(stopId, snapshotRow) {
       }
     }
 
-    await artConn.query("COMMIT");
-    await athConn.query("COMMIT");
-    await heraConn.query("COMMIT");
-
-    return await inspectAndVerifyStop(numericStopId);
+    const changes = [
+      { target: "Artemis", connection: artConn, row: fragment === "Artemis" ? clean : null },
+      { target: "Athena", connection: athConn, row: fragment === "Athena" ? clean : null },
+    ];
+    await commitReplicatedWrite(heraConn, numericStopId, changes, journaled ? { operationId: randomUUID() } : null);
   } catch (err) {
     await safeRollbackAndRelease(artConn);
     artConn = null;
     await safeRollbackAndRelease(athConn);
     athConn = null;
-    await safeRollbackAndRelease(heraConn);
+    await safeRollbackAndRelease(heraConn, lockKey);
     heraConn = null;
     throw err;
   } finally {

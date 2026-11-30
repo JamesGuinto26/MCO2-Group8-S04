@@ -132,14 +132,16 @@ function buildSimulationAnalysis({
   );
 
   const notes = [];
-  if (caseType === "case1" || writes.length === 0) {
+  if (results.some((result) => result.status !== "COMMITTED")) {
+    notes.push("Some transactions did not finish replication. Check their individual outcomes and the Recovery tab.");
+  } else if (caseType === "case1" || writes.length === 0) {
     notes.push(
       `All ${reads.length} concurrent read transactions executed in parallel with zero lock blocking under ${isolationLevel}.`
     );
   } else if (reads.length > 0 && writes.length > 0) {
     if (isolationLevel === "REPEATABLE READ") {
       notes.push(
-        `MVCC snapshot isolation kept concurrent reads non-blocking and repeatable (${nonRepeatableObserved ? "anomaly detected" : "Read #1 === Read #2"}) while the write replicated atomically.`
+        `MVCC snapshot isolation kept concurrent reads non-blocking and repeatable (${nonRepeatableObserved ? "anomaly detected" : "Read #1 === Read #2"}) while the write replicated.`
       );
     } else if (isolationLevel === "READ COMMITTED") {
       notes.push(

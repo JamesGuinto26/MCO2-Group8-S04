@@ -3,6 +3,7 @@ import type {
   HealthResponse,
   IsolationLevel,
   RailwayService,
+  RecoveryStatus,
   ReplicaVerification,
   SamplesResponse,
   ServicesResponse,
@@ -41,6 +42,31 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
     throw new ApiError(`Health check failed (${res.status})`, res.status);
   }
   return res.json() as Promise<HealthResponse>;
+}
+
+async function recoveryRequest(path: string, options?: RequestInit): Promise<RecoveryStatus> {
+  const res = await fetch(`${API_BASE}/api/recovery/${path}`, options);
+  const body = (await res.json().catch(() => null)) as RecoveryStatus | null;
+  if (!res.ok || !body?.success) {
+    throw new ApiError(body?.message || `Recovery request failed (${res.status})`, res.status);
+  }
+  return body;
+}
+
+export function fetchRecoveryStatus(signal?: AbortSignal) {
+  return recoveryRequest('status', { signal });
+}
+
+export function changeRecoveryState(
+  token: string,
+  action: 'switchover' | 'replay',
+  payload: { offlineNode: ShardName } | { limit: number },
+) {
+  return recoveryRequest(action, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  });
 }
 
 export interface ServicesQueryParams {

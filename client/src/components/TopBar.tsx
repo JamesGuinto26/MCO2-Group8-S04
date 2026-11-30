@@ -19,7 +19,9 @@ export function TopBar({ health, healthStatus, activeShards, onRefreshHealth }: 
       ? health?.server || 'Central Backend'
       : healthStatus === 'checking'
         ? 'Connecting...'
-        : 'API Offline';
+        : health?.recoveryPhase
+          ? 'API · Recovery mode'
+          : 'API Offline';
 
   return (
     <header className="topbar">

@@ -1,5 +1,6 @@
 import express from "express";
-import { heraDB, artemisDB, athenaDB } from "../db.js";
+import { nodePools } from "../db.js";
+import { withRecoveryReadState } from "../lib/recovery.js";
 import {
   DEFAULT_ISOLATION_LEVEL,
   normalizeIsolationLevel,
@@ -13,6 +14,20 @@ import {
 } from "../lib/transactionManager.js";
 
 const router = express.Router();
+
+function writeStatus(outcome, committedStatus) {
+  if (outcome.status === "COMMITTED") return committedStatus;
+  if (outcome.status === "REPLICATION_PENDING") return 202;
+  if (outcome.status === "COMMIT_UNKNOWN") return 503;
+  return 409;
+}
+
+function writeMessage(outcome, committedMessage) {
+  if (outcome.status === "COMMITTED") return committedMessage;
+  if (outcome.status === "REPLICATION_PENDING") return "The write committed locally. Replication is pending.";
+  if (outcome.status === "COMMIT_UNKNOWN") return "The commit could not be confirmed. Inspect recovery status before retrying.";
+  return outcome.error;
+}
 
 // GET /api/services — Sharded date-range query (Part 1)
 router.get("/", async (req, res) => {
@@ -65,47 +80,34 @@ router.get("/", async (req, res) => {
       return Number(result.total);
     };
 
-    let results = [];
-    let shardsUsed = [];
-    let totalCount = 0;
+    const { results, totalCount, shardsUsed } = await withRecoveryReadState(async ({ offlineNode, preferHera }) => {
+      const ranges = [];
+      const fullYear = startDate === "2023-01-01" && endDate === "2023-12-31";
+      if (offlineNode !== "Hera" && (fullYear || preferHera)) {
+        ranges.push(["Hera", startDate, endDate]);
+      } else {
+        const firstHalfStart = startDate;
+        const firstHalfEnd = endDate < "2023-06-30" ? endDate : "2023-06-30";
+        const secondHalfStart = startDate > "2023-07-01" ? startDate : "2023-07-01";
+        const secondHalfEnd = endDate;
 
-    if (startDate === "2023-01-01" && endDate === "2023-12-31") {
-      const [heraResults, heraCount] = await Promise.all([
-        fetchFromShard(heraDB, startDate, endDate),
-        countFromShard(heraDB, startDate, endDate),
-      ]);
-      results = heraResults;
-      totalCount = heraCount;
-      shardsUsed = ["Hera"];
-    } else {
-      const firstHalfStart = startDate;
-      const firstHalfEnd = endDate < "2023-06-30" ? endDate : "2023-06-30";
-      const secondHalfStart = startDate > "2023-07-01" ? startDate : "2023-07-01";
-      const secondHalfEnd = endDate;
-
-      const queries = [];
-      const countQueries = [];
-
-      if (firstHalfStart <= firstHalfEnd) {
-        queries.push(fetchFromShard(artemisDB, firstHalfStart, firstHalfEnd));
-        countQueries.push(countFromShard(artemisDB, firstHalfStart, firstHalfEnd));
-        shardsUsed.push("Artemis");
+        if (firstHalfStart <= firstHalfEnd) {
+          ranges.push([offlineNode === "Artemis" ? "Hera" : "Artemis", firstHalfStart, firstHalfEnd]);
+        }
+        if (secondHalfStart <= secondHalfEnd) {
+          ranges.push([offlineNode === "Athena" ? "Hera" : "Athena", secondHalfStart, secondHalfEnd]);
+        }
       }
 
-      if (secondHalfStart <= secondHalfEnd) {
-        queries.push(fetchFromShard(athenaDB, secondHalfStart, secondHalfEnd));
-        countQueries.push(countFromShard(athenaDB, secondHalfStart, secondHalfEnd));
-        shardsUsed.push("Athena");
-      }
-
-      const [shardResults, shardCounts] = await Promise.all([
-        Promise.all(queries),
-        Promise.all(countQueries),
-      ]);
-
-      results = shardResults.flat();
-      totalCount = shardCounts.reduce((sum, count) => sum + count, 0);
-    }
+      const responses = await Promise.all(ranges.map(([node, start, end]) => Promise.all([
+        fetchFromShard(nodePools[node], start, end), countFromShard(nodePools[node], start, end),
+      ])));
+      return {
+        results: responses.flatMap(([rows]) => rows),
+        totalCount: responses.reduce((sum, [, count]) => sum + count, 0),
+        shardsUsed: ranges.map(([node]) => node),
+      };
+    });
 
     results.sort((a, b) => {
       const dateComparison = a.service_date.localeCompare(b.service_date);
@@ -131,7 +133,7 @@ router.get("/", async (req, res) => {
     });
   } catch (error) {
     console.error("Distributed query error:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: "Failed to retrieve railway services.",
       error: error.message,
@@ -176,7 +178,7 @@ router.get("/:stopId", async (req, res) => {
       verification,
     });
   } catch (error) {
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: "Transactional read failed.",
       error: error.message,
@@ -212,18 +214,16 @@ router.post("/", async (req, res) => {
 
     const verification = await inspectAndVerifyStop(stop_id);
 
-    res.status(outcome.status === "COMMITTED" ? 201 : 409).json({
-      success: outcome.status === "COMMITTED",
-      message:
-        outcome.status === "COMMITTED"
-          ? `Inserted stop_id=${stop_id} via ${outcome.originNode} and replicated.`
-          : outcome.error,
+    const httpStatus = writeStatus(outcome, 201);
+    res.status(httpStatus).json({
+      success: httpStatus < 300,
+      message: writeMessage(outcome, `Inserted stop_id=${stop_id} via ${outcome.originNode} and replicated.`),
       transaction: outcome,
       events,
       verification,
     });
   } catch (error) {
-    res.status(400).json({
+    res.status(error.statusCode || 400).json({
       success: false,
       message: error.message,
     });
@@ -258,18 +258,16 @@ router.put("/:stopId", async (req, res) => {
 
     const verification = await inspectAndVerifyStop(stopId);
 
-    res.status(outcome.status === "COMMITTED" ? 200 : 409).json({
-      success: outcome.status === "COMMITTED",
-      message:
-        outcome.status === "COMMITTED"
-          ? `Updated stop_id=${stopId} via ${outcome.originNode} and replicated.`
-          : outcome.error,
+    const httpStatus = writeStatus(outcome, 200);
+    res.status(httpStatus).json({
+      success: httpStatus < 300,
+      message: writeMessage(outcome, `Updated stop_id=${stopId} via ${outcome.originNode} and replicated.`),
       transaction: outcome,
       events,
       verification,
     });
   } catch (error) {
-    res.status(400).json({
+    res.status(error.statusCode || 400).json({
       success: false,
       message: error.message,
     });
@@ -298,18 +296,16 @@ router.delete("/:stopId", async (req, res) => {
 
     const verification = await inspectAndVerifyStop(stopId);
 
-    res.status(outcome.status === "COMMITTED" ? 200 : 409).json({
-      success: outcome.status === "COMMITTED",
-      message:
-        outcome.status === "COMMITTED"
-          ? `Deleted stop_id=${stopId} via ${outcome.originNode} and replicated.`
-          : outcome.error,
+    const httpStatus = writeStatus(outcome, 200);
+    res.status(httpStatus).json({
+      success: httpStatus < 300,
+      message: writeMessage(outcome, `Deleted stop_id=${stopId} via ${outcome.originNode} and replicated.`),
       transaction: outcome,
       events,
       verification,
     });
   } catch (error) {
-    res.status(400).json({
+    res.status(error.statusCode || 400).json({
       success: false,
       message: error.message,
     });

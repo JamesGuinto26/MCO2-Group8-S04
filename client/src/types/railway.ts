@@ -40,7 +40,7 @@ export interface ServicesResponse {
 
 export interface NodeHealthStatus {
   online: boolean;
-  latencyMs: number;
+  latencyMs: number | null;
   isolationLevel: string | null;
   error: string | null;
 }
@@ -52,6 +52,7 @@ export interface HealthResponse {
   currentNode?: ShardName;
   defaultIsolationLevel?: IsolationLevel;
   nodes?: Record<ShardName, NodeHealthStatus>;
+  recoveryPhase?: 'DEGRADED' | 'REPLAYING';
   timestamp: string;
 }
 
@@ -109,7 +110,8 @@ export interface TransactionOutcome {
   targetNode: ShardName;
   routedVia: string | null;
   isolationLevel: IsolationLevel;
-  status: 'COMMITTED' | 'ROLLED_BACK';
+  status: 'COMMITTED' | 'ROLLED_BACK' | 'REPLICATION_PENDING' | 'COMMIT_UNKNOWN';
+  operationId?: string;
   lockWaitMs: number;
   durationMs: number;
   startedAtMs?: number;
@@ -149,4 +151,16 @@ export interface CrudTransactionResponse {
   transaction: TransactionOutcome;
   events: Omit<TimelineEvent, 'tMs'>[];
   verification: ReplicaVerification;
+}
+
+export interface RecoveryStatus {
+  success: boolean;
+  enabled: boolean;
+  phase: 'HEALTHY' | 'DEGRADED' | 'REPLAYING';
+  offlineNode: ShardName | null;
+  nodes: Record<ShardName, 'AVAILABLE' | 'UNAVAILABLE' | 'RECOVERING'>;
+  pendingCount: number;
+  pending: { operationId: string; stopId: number; sourceNode: ShardName; targetNode: ShardName }[];
+  verifiedWrites?: number;
+  message?: string;
 }

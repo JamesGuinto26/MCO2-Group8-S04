@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
-const createDBPool = (prefix) => {
+const createDBPool = (prefix, connectionLimit = 25) => {
   return mysql.createPool({
     host: process.env[`${prefix}_DB_HOST`],
     port: Number(process.env[`${prefix}_DB_PORT`]),
@@ -15,7 +15,7 @@ const createDBPool = (prefix) => {
     database: "railway_db",
     dateStrings: true,
     waitForConnections: true,
-    connectionLimit: 25,
+    connectionLimit,
     queueLimit: 0,
     connectTimeout: 5000,
   });
@@ -24,6 +24,7 @@ const createDBPool = (prefix) => {
 export const heraDB = createDBPool("HERA");
 export const artemisDB = createDBPool("ARTEMIS");
 export const athenaDB = createDBPool("ATHENA");
+export const recoveryControlDB = createDBPool("HERA", 12);
 
 export const NODE_NAMES = ["Hera", "Artemis", "Athena"];
 
@@ -35,9 +36,12 @@ export const nodePools = {
 
 export const CURRENT_NODE = process.env.NODE_NAME || "Hera";
 
-export async function checkAllNodesHealth() {
+export async function checkAllNodesHealth(offlineNode) {
   const entries = await Promise.all(
     NODE_NAMES.map(async (name) => {
+      if (name === offlineNode) {
+        return [name, { online: false, latencyMs: null, isolationLevel: null, error: "Simulated outage or catch-up in progress." }];
+      }
       const pool = nodePools[name];
       for (let attempt = 0; attempt < 2; attempt++) {
         const started = performance.now();

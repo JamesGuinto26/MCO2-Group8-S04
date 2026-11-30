@@ -8,7 +8,7 @@ interface SideRailProps {
 const NAV_ITEMS: { id: WorkspaceTab; label: string; tag: string }[] = [
   { id: 'timetable', label: 'Service Timetable', tag: 'Live' },
   { id: 'concurrency', label: 'Concurrency Control', tag: 'Live' },
-  { id: 'recovery', label: 'Failure & Recovery', tag: 'Part 3' },
+  { id: 'recovery', label: 'Failure & Recovery', tag: 'Demo' },
 ];
 
 export function SideRail({ activeTab, onSelectTab }: SideRailProps) {

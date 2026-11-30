@@ -74,59 +74,39 @@ export function rowsEqual(a, b) {
  * Queries Hera (and falls back to fragments if needed) to locate the owning
  * fragment for a stop_id without requiring the caller to know physical placement.
  */
-export async function locateStopAcrossNodes(stopId) {
-  const [heraRows] = await nodePools.Hera.execute(
+async function lookupStop(node, stopId) {
+  const [[row]] = await nodePools[node].execute(
     `SELECT stop_id, service_id, service_date, service_type,
             TRIM(TRAILING '\r' FROM station_code) AS station_code
      FROM railway_services
      WHERE stop_id = ?`,
     [stopId]
   );
+  return cleanServiceRow(row);
+}
 
-  if (heraRows.length > 0) {
-    const row = cleanServiceRow(heraRows[0]);
-    const fragment = getFragmentForDate(row.service_date);
-    return {
-      exists: true,
-      row,
-      fragment,
-      replicas: ["Hera", fragment],
-    };
+export async function locateStopAcrossNodes(stopId, { offlineNode, preferHera } = {}) {
+  if (offlineNode !== "Hera") {
+    const row = await lookupStop("Hera", stopId);
+    if (row) {
+      const fragment = getFragmentForDate(row.service_date);
+      return {
+        exists: true,
+        row,
+        fragment,
+        replicas: ["Hera", fragment].filter((node) => node !== offlineNode),
+      };
+    }
   }
 
-  const [[artRows], [athRows]] = await Promise.all([
-    nodePools.Artemis.execute(
-      `SELECT stop_id, service_id, service_date, service_type,
-              TRIM(TRAILING '\r' FROM station_code) AS station_code
-       FROM railway_services
-       WHERE stop_id = ?`,
-      [stopId]
-    ),
-    nodePools.Athena.execute(
-      `SELECT stop_id, service_id, service_date, service_type,
-              TRIM(TRAILING '\r' FROM station_code) AS station_code
-       FROM railway_services
-       WHERE stop_id = ?`,
-      [stopId]
-    ),
-  ]);
-
-  if (artRows.length > 0) {
-    return {
-      exists: true,
-      row: cleanServiceRow(artRows[0]),
-      fragment: "Artemis",
-      replicas: ["Artemis"],
-    };
-  }
-
-  if (athRows.length > 0) {
-    return {
-      exists: true,
-      row: cleanServiceRow(athRows[0]),
-      fragment: "Athena",
-      replicas: ["Athena"],
-    };
+  if (!preferHera) {
+    const fragments = ["Artemis", "Athena"].filter((node) => node !== offlineNode);
+    const rows = await Promise.all(fragments.map((node) => lookupStop(node, stopId)));
+    const found = rows.findIndex(Boolean);
+    if (found !== -1) {
+      const fragment = fragments[found];
+      return { exists: true, row: rows[found], fragment, replicas: [fragment] };
+    }
   }
 
   return {
